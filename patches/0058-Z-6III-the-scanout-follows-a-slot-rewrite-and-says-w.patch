@@ -1,0 +1,209 @@
+From 175d21416253b0c4b6a70d383426a46f6f057dfd Mon Sep 17 00:00:00 2001
+From: a <a@b>
+Date: Sun, 13 Dec 2026 05:06:42 +0800
+Subject: [PATCH 58/59] Z 6III: the scanout follows a slot rewrite, and says
+ what a slot holds
+
+The 1548 window froze on the first frame it composed in two runs: the
+firmware rewrote the slot registers (+0x2400..+0x26ff) and never sent the
+layer request at +0x2684 the latch waited for, so every later draw landed
+in a buffer nothing read. It looked like the GUI had stopped drawing --
+the graphics engine's own log said otherwise.
+
+A rewrite that has been stable for one period is now taken as a frame
+boundary too, and reported the first time it happens. That the real
+controller latches without the request is not established; the note at
+z63_scanout_latch() says so.
+
+Second, a black screen could not distinguish the wrong buffer from a right
+buffer whose alpha plane is zero. The slot now reports, once per change,
+its two addresses, both strides, and how many pixels of the alpha plane
+are not transparent. That reported 0 of 698368 for the frozen buffer and
+75907 of 698368 for the one the GUI was drawing into -- the answer, on the
+first frame, that this run had been guessing at.
+---
+ hw/arm/nikon-z63-scanout.h | 112 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 105 insertions(+), 7 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-scanout.h b/hw/arm/nikon-z63-scanout.h
+index d153f1718..3a54a402b 100644
+--- a/hw/arm/nikon-z63-scanout.h
++++ b/hw/arm/nikon-z63-scanout.h
+@@ -81,6 +81,15 @@
+  * whole, and the console's own refresh does not recompose; the timer below
+  * is the only producer of frames.
+  *
++ * This image does not always send that request, though: two runs were
++ * caught where it rewrote the slot registers and never asked, so the latch
++ * kept the first buffer the display ever composed and everything the GUI
++ * drew afterwards went nowhere. z63_scanout_latch() therefore also accepts
++ * a rewrite that has been stable for one period, and says so the first time
++ * it does. Whether the real controller latches without the request is NOT
++ * established -- this is a declared choice, made because the alternative is
++ * a window that freezes on a frame the user has left behind.
++ *
+  * It does not invent a picture. A frame is produced only when the firmware
+  * has programmed a configuration this code can read honestly: a nonzero
+  * output size, at least one enabled ROI slot with a nonzero DMA address and
+@@ -188,6 +197,21 @@ QEMU_BUILD_BUG_ON(offsetof(Z63LiveHeader, seq) != 16);
+ QEMU_BUILD_BUG_ON(offsetof(Z63LiveHeader, note) != 48);
+ QEMU_BUILD_BUG_ON(sizeof(Z63LiveHeader) > Z63_LIVE_HEADER);
+ 
++/* What a slot's planes actually contained, said once per change.
++ *
++ * A slot that composes to black has two very different causes -- the wrong
++ * buffer, or a right buffer whose alpha plane is zero -- and a screen that
++ * stays black cannot tell them apart. This counts the pixels the alpha
++ * plane marks as visible and prints it with the two addresses, so the next
++ * session starts from the answer instead of guessing. It is host-side only
++ * and reported when the percentage or either address changes, so a still
++ * screen costs nothing after the first frame. */
++typedef struct Z63SlotReport {
++    bool valid;
++    uint64_t base, alpha;
++    unsigned percent;
++} Z63SlotReport;
++
+ typedef struct Z63Scanout {
+     QemuConsole *con;
+     QEMUTimer *timer;
+@@ -209,6 +233,14 @@ typedef struct Z63Scanout {
+     /* The slot registers as latched at the last frame boundary. */
+     uint32_t layer[(0x2700 - 0x2400) / 4];
+     bool latched;
++    /* The live slot registers as they stood one period ago, so a rewrite
++     * the firmware has finished counts as a frame boundary; see
++     * z63_scanout_latch(). */
++    uint32_t live_prev[(0x2700 - 0x2400) / 4];
++    bool live_prev_valid;
++    bool follow_reported;
++    uint64_t switches;
++    Z63SlotReport slot_report[Z63_DISP_SLOTS];
+     uint32_t *back;             /* the frame being composed */
+     size_t back_size;
+ } Z63Scanout;
+@@ -323,19 +355,59 @@ static inline uint32_t z63_disp_reg(Z63Scanout *s, unsigned off)
+     return s->disp->unit_regs[s->unit][off / 4];
+ }
+ 
+-/* A frame boundary: take the slot registers if a switch was requested. */
++/* A frame boundary: take the slot registers as the frame to compose.
++ *
++ * The firmware is supposed to announce a switch: it writes the next
++ * buffer's addresses into the slot registers and then asks with the layer
++ * request at +0x2684, which is why only a request used to move this latch.
++ * That is not what this image does every time. Two states were caught with
++ * it: one where the window froze on the first frame the display ever
++ * composed and every later draw landed in a buffer nothing read, and one
++ * where the same happened after a MENU key. Both looked like "the firmware
++ * stopped drawing" until the registers were watched -- the slot address had
++ * changed and the latch had not followed it.
++ *
++ * So a rewrite is accepted as a boundary too, under two conditions that keep
++ * the tearing the request exists to prevent out: the live block must differ
++ * from the latched copy, and it must be identical to the copy seen one
++ * period ago, so the firmware is not halfway through writing it. The first
++ * time that happens the report says so, because it means this image is not
++ * using the request and the model is composing from a guess about when the
++ * registers are whole.
++ */
+ static bool z63_scanout_latch(Z63Scanout *s)
+ {
+     uint32_t *r = s->disp->unit_regs[s->unit];
++    uint32_t live[ARRAY_SIZE(s->layer)];
++    bool changed, stable;
++
++    memcpy(live, &r[0x2400 / 4], sizeof(live));
+ 
+     /* Until a slot is enabled there is no frame to keep, so follow the
+-     * registers; after that, only a request moves the latch. */
+-    if (s->latched && !r[0x2684 / 4] &&
++     * registers; after that, a request or a finished rewrite. */
++    if (s->latched && !r[Z63_DISP_R_LAYERREQ / 4] &&
+         (s->layer[(Z63_DISP_R_ROIEN - 0x2400) / 4] & 0x3ff)) {
+-        return false;
++        changed = memcmp(live, s->layer, sizeof(live)) != 0;
++        stable = s->live_prev_valid &&
++                 !memcmp(live, s->live_prev, sizeof(live));
++        memcpy(s->live_prev, live, sizeof(live));
++        s->live_prev_valid = true;
++        if (!changed || !stable) {
++            return false;
++        }
++        if (!s->follow_reported) {
++            s->follow_reported = true;
++            error_report("Z63_SCANOUT: the slot registers were rewritten "
++                         "without the layer request at +%#x; composing from "
++                         "the whole block instead (see nikon-z63-scanout.h)",
++                         Z63_DISP_R_LAYERREQ);
++        }
+     }
+-    memcpy(s->layer, &r[0x2400 / 4], sizeof(s->layer));
++    memcpy(s->layer, live, sizeof(s->layer));
++    memcpy(s->live_prev, live, sizeof(s->live_prev));
++    s->live_prev_valid = true;
+     s->latched = true;
++    s->switches++;
+     return true;
+ }
+ 
+@@ -422,10 +494,32 @@ static hwaddr z63_scanout_phys(uint64_t bus, uint64_t len)
+     return bus;
+ }
+ 
++/* What a slot's planes actually contained, said once per change. */
++static void z63_scanout_slot_report(Z63Scanout *s, unsigned slot,
++                                    uint64_t base, uint64_t alpha,
++                                    unsigned stride, unsigned astride,
++                                    unsigned lit, unsigned total)
++{
++    Z63SlotReport *r = &s->slot_report[slot];
++    unsigned percent = total ? (lit * 100) / total : 0;
++
++    if (r->valid && r->base == base && r->alpha == alpha &&
++        r->percent == percent) {
++        return;
++    }
++    r->valid = true;
++    r->base = base;
++    r->alpha = alpha;
++    r->percent = percent;
++    error_report("Z63_SCANOUT: slot %u: colour %#" PRIx64 " stride %u, alpha "
++                 "%#" PRIx64 " stride %u -- %u of %u pixels (%%%u) are not "
++                 "transparent", slot, base, stride, alpha, astride,
++                 lit, total, percent);
++}
++
+ /* Format 6, one slot: 4:2:2 Y0 Y1 U V plus an A8 plane, through the
+  * matrix, over what is already in dst -- the direct input's picture, or
+- * black. Returns false (after saying why) if it cannot. */
+-static bool z63_scanout_yuva(Z63Scanout *s, unsigned slot, uint64_t base,
++ * black. Returns false (after saying why) if it cannot. */static bool z63_scanout_yuva(Z63Scanout *s, unsigned slot, uint64_t base,
+                              unsigned sw, unsigned sh, unsigned stride,
+                              unsigned dx0, unsigned dy0, unsigned w,
+                              unsigned h, uint32_t *dst)
+@@ -437,6 +531,7 @@ static bool z63_scanout_yuva(Z63Scanout *s, unsigned slot, uint64_t base,
+     hwaddr color = z63_scanout_phys(base, (uint64_t)stride * sh);
+     hwaddr alpha = z63_scanout_phys(abus, (uint64_t)astride * sh);
+     g_autofree uint8_t *crow = NULL, *arow = NULL;
++    unsigned lit = 0, total = 0;
+     int m[9];
+ 
+     if (!color || !alpha || stride < sw * 2 || astride < sw || (sw & 1)) {
+@@ -465,6 +560,8 @@ static bool z63_scanout_yuva(Z63Scanout *s, unsigned slot, uint64_t base,
+             uint32_t *out = &dst[(dy0 + y) * w + dx0 + x];
+             uint32_t below = *out, px = 0;
+ 
++            lit += a != 0;
++            total++;
+             for (unsigned r = 0; r < 3; r++) {
+                 int v = CLAMP((m[r * 3] * in[0] + m[r * 3 + 1] * in[1] +
+                                m[r * 3 + 2] * in[2] + 32) >> 6, 0, 255);
+@@ -476,6 +573,7 @@ static bool z63_scanout_yuva(Z63Scanout *s, unsigned slot, uint64_t base,
+             *out = px;
+         }
+     }
++    z63_scanout_slot_report(s, slot, base, abus, stride, astride, lit, total);
+     return true;
+ }
+ 

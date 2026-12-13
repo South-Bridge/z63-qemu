@@ -1,0 +1,34 @@
+From 40454f6c5de63585f58ffe25bb966b6fcaeaf24f Mon Sep 17 00:00:00 2001
+From: a <a@b>
+Date: Sun, 13 Dec 2026 15:24:23 +0800
+Subject: [PATCH] Z 6III: the graphics engine's clears name their target
+
+A slot that composes to black leaves two questions the old report could not
+answer: which buffer the engine was clearing, and whether that was the plane
+the display reads or one of the 720x480 canvases the GUI draws into first.
+
+The clear report now carries the target's bus address and the physical
+address it resolves to. In the 2.01 image the camera's own GUI clears
+0x5e8fe400 (slot 0's colour plane, 512x682 of 4-byte YUVA pairs) and
+0x5ea53400 (its alpha plane, 1024x682 of A8, cleared to zero) -- and also
+0x62430400 and 0x6419ab80, two 720x480 canvases that are neither.
+---
+ hw/arm/nikon-z63-gfx.h | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-gfx.h b/hw/arm/nikon-z63-gfx.h
+index d8160e711..3d58be82f 100644
+--- a/hw/arm/nikon-z63-gfx.h
++++ b/hw/arm/nikon-z63-gfx.h
+@@ -1792,8 +1792,9 @@ static const char *z63_gfx_clear_packet(Z63Gfx *g, unsigned reg)
+         g->clear_phase = 3;
+         if (g->clear_jobs <= 8 || !(g->clear_jobs & (g->clear_jobs - 1))) {
+             error_report("Z63_GFX: clear %" PRIu64 ": %ux%u, %u bytes a "
+-                         "pixel, color 0x%08x", g->clear_jobs, width, height,
+-                         bpp, g->clear_color);
++                         "pixel, color 0x%08x, target bus %#" PRIx64
++                         " (phys %#" HWADDR_PRIx ")", g->clear_jobs, width,
++                         height, bpp, g->clear_color, (uint64_t)cg[2], target);
+         }
+     } else if (reg == 0xb09 && g->need == 1) {
+         static const uint32_t sequence[3] = { 0x01030200, 0x01010000,
