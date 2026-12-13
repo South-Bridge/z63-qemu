@@ -25,9 +25,12 @@ yourself.
 
 ## Build
 
+The complete path from a fresh machine — the packages, the two build steps, and
+what each camera input file is and where it comes from — is in
+**[docs/BUILD.md](docs/BUILD.md)**. In short:
+
 ```sh
-# QEMU 10.2.4 sources, then:
-git init && git add -A && git -c user.email=a@b -c user.name=a commit -m base
+git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -qm base
 git am /path/to/patches/*.patch
 ./configure --target-list=aarch64-softmmu --enable-plugins --disable-docs --disable-werror
 ninja -C build qemu-system-aarch64
@@ -37,6 +40,15 @@ sh z63-tools/plugins/build.sh          # z63log / z63watch / z63ftrace
 About two minutes on a 16-core host.
 
 ## Run
+
+```sh
+tools/run_z63.sh --assets /path/to/ASSETS --card /path/to/card.raw --tag A
+```
+
+It checks the inputs, prints the machine line it used, and starts the camera;
+`--assets` is the directory holding `eg.bi`, `loader.bin`, `snor_user.bin`,
+`ex.bi`, `nand.img` and `bars.raw` (see BUILD.md §2). By hand, the same machine
+line is:
 
 ```sh
 qemu-system-aarch64 -name z63 \
@@ -142,8 +154,10 @@ Everything here is host-side emulation. No Nikon code or data is distributed.
 仓库里是 `nikon-z63` 机器的 **59 个补丁**（打在 QEMU 10.2.4 上）和配套的宿主侧工具，
 不含任何尼康固件、ROM dump 或相机镜像。
 
-- 构建：解包 QEMU 10.2.4 → `git am patches/*.patch` → `./configure --target-list=aarch64-softmmu --enable-plugins` → `ninja`
-- 运行：见上面 Run 段，`lens=on` 必加，`-accel tcg,thread=single` 必加（否则机身 MCU 的按键轮询多数起不来，画面正常但按键无反应）
-- 看画面：`-display none` 是故意的，画面在 `scanout-live` 文件里；`tools/webview.py` 把它做成网页 + 按键按钮
+- 完整构建步骤、每个素材文件是什么/从哪来：见 **`docs/BUILD.md`**（含依赖包、两步构建、素材表）
+- 一键启动：`tools/run_z63.sh --assets <素材目录> --card <卡镜像> --tag A`
+- 看画面：`-display none` 是故意的，画面在 `scanout-live` 文件里；`tools/webview.py` 做成网页 + 按键按钮
+- 按键要**按住 0.15–0.2 s**（机身 MCU 每 ~12 ms 轮询一次，瞬时按下会漏）
+- `-accel tcg,thread=single` 必加，否则多数启动按键无反应（原因见上面 "Why single-threaded TCG"）
 - 本轮新增：`0058`（scanout 跟随槽寄存器改写 + slot 透明度报告）、`0059`（GFX clear 报目标地址）
-- `docs/` 里是交接文档：显示补齐的实测结论、声音菜单文字核查、以及这条流水线的状态
+- `docs/` 里还有交接文档与三张实拍图
